@@ -122,6 +122,11 @@ class AiServiceEndpointTests(unittest.TestCase):
                     "email": "second@example.com",
                     "messages": [],
                 },
+                {
+                    "id": "olena",
+                    "name": "Демо-бот",
+                    "messages": [],
+                },
             ],
         }
 
@@ -133,6 +138,7 @@ class AiServiceEndpointTests(unittest.TestCase):
         status, loaded_first_state, _ = self.request_json("/api/state", cookie=first_cookie)
         self.assertEqual(status, 200)
         self.assertEqual(loaded_first_state["profile"]["name"], "Перший")
+        self.assertEqual([chat["id"] for chat in loaded_first_state["chats"]], ["second"])
 
         status, _, _ = self.request_json("/api/state")
         self.assertEqual(status, 401)

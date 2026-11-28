@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent
 MAX_REQUEST_SIZE = 16 * 1024 * 1024
 MAX_TEXT_LENGTH = 5000
 DB_PATH = Path(os.environ.get("TEAMCHAT_DB", str(ROOT / "teamchat.db")))
+DEMO_CHAT_IDS = {"olena", "andrii", "iryna", "maksym", "sofia"}
 
 
 class ServiceError(Exception):
@@ -388,7 +389,11 @@ def load_user_state(user):
             (user["id"],),
         ).fetchone()
     if row:
-        return json.loads(row["state_json"])
+        state = json.loads(row["state_json"])
+        cleaned_state = remove_demo_chats(state)
+        if cleaned_state != state:
+            save_user_state(user, cleaned_state)
+        return cleaned_state
     return {
         "chats": [],
         "profile": {
@@ -422,7 +427,7 @@ def save_user_state(user, state):
             ):
                 raise ServiceError("Некоректний формат повідомлення.", 400)
 
-    encoded_state = json.dumps(state, ensure_ascii=False)
+    encoded_state = json.dumps(remove_demo_chats(state), ensure_ascii=False)
     with get_database() as connection:
         connection.execute(
             """
@@ -431,6 +436,24 @@ def save_user_state(user, state):
             """,
             (user["id"], encoded_state),
         )
+
+
+def remove_demo_chats(state):
+    cleaned = dict(state)
+    cleaned_chats = []
+    for chat in state["chats"]:
+        if chat.get("id") in DEMO_CHAT_IDS:
+            continue
+        if chat.get("isGroup") and isinstance(chat.get("members"), list):
+            chat = dict(chat)
+            chat["members"] = [
+                member
+                for member in chat["members"]
+                if not isinstance(member, dict) or member.get("id") not in DEMO_CHAT_IDS
+            ]
+        cleaned_chats.append(chat)
+    cleaned["chats"] = cleaned_chats
+    return cleaned
 
 
 def store_direct_message(sender, payload):
