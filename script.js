@@ -2,69 +2,6 @@ if (window.location.protocol === "file:") {
   window.location.replace("http://127.0.0.1:8000/");
 }
 
-const defaultChats = [
-  {
-    id: "olena",
-    name: "Олена Мельник",
-    initials: "ОМ",
-    color: "coral",
-    status: "online",
-    messages: [
-      { sender: "contact", text: "Привіт! Як справи?", time: "14:10", datetime: "2026-10-31T14:10" },
-      { sender: "you", text: "Привіт! Усе добре, дякую. А в тебе?", time: "14:12", datetime: "2026-10-31T14:12" },
-      { sender: "contact", text: "Чудово! Може, вип'ємо кави цього тижня?", time: "14:15", datetime: "2026-10-31T14:15" },
-    ],
-  },
-  {
-    id: "andrii",
-    name: "Андрій Коваль",
-    initials: "АК",
-    color: "blue",
-    status: "away",
-    messages: [
-      { sender: "contact", text: "Дякую за допомогу!", time: "13:42", datetime: "2026-10-31T13:42" },
-      { sender: "you", text: "Радий був допомогти!", time: "13:45", datetime: "2026-10-31T13:45" },
-      { sender: "contact", text: "Наступного разу пригощу кавою 🙂", time: "13:47", datetime: "2026-10-31T13:47" },
-    ],
-  },
-  {
-    id: "iryna",
-    name: "Ірина Петренко",
-    initials: "ІП",
-    color: "purple",
-    status: "offline",
-    messages: [
-      { sender: "contact", text: "До зустрічі завтра", time: "Вчора", datetime: "2026-10-30T18:25" },
-      { sender: "you", text: "Так, до зустрічі! Буду вчасно.", time: "Вчора", datetime: "2026-10-30T18:28" },
-      { sender: "contact", text: "Чудово, тоді до завтра!", time: "Вчора", datetime: "2026-10-30T18:30" },
-    ],
-  },
-  {
-    id: "maksym",
-    name: "Максим Бондар",
-    initials: "МБ",
-    color: "green",
-    status: "busy",
-    messages: [
-      { sender: "contact", text: "Надіслав тобі фото з подорожі 📸", time: "12:18", datetime: "2026-10-31T12:18" },
-      { sender: "you", text: "Краєвид неймовірний! Де це?", time: "12:21", datetime: "2026-10-31T12:21" },
-      { sender: "contact", text: "Це Карпати, біля озера Синевир.", time: "12:24", datetime: "2026-10-31T12:24" },
-    ],
-  },
-  {
-    id: "sofia",
-    name: "Софія Шевченко",
-    initials: "СШ",
-    color: "gold",
-    status: "online",
-    messages: [
-      { sender: "contact", text: "План на вихідні ще в силі?", time: "11:06", datetime: "2026-10-31T11:06" },
-      { sender: "you", text: "Так! Зустрінемось у суботу о 12?", time: "11:10", datetime: "2026-10-31T11:10" },
-      { sender: "contact", text: "Домовились, до зустрічі!", time: "11:12", datetime: "2026-10-31T11:12" },
-    ],
-  },
-];
-
 const chatList = document.querySelector("#chat-list");
 const chatCount = document.querySelector("#chat-count");
 const conversationAvatar = document.querySelector("#conversation-avatar");
@@ -123,7 +60,6 @@ const loginError = document.querySelector("#login-error");
 const registerError = document.querySelector("#register-error");
 const authSwitch = document.querySelector("#auth-switch");
 const logoutButton = document.querySelector("#logout-button");
-const storageKey = "teamchat-state-v1";
 const themeStorageKey = "teamchat-theme-v1";
 const stickers = [
   "😀", "😃", "😄", "😁", "😆", "😅", "😂", "🙂", "🙃", "😉", "😊", "😍",
@@ -136,7 +72,7 @@ const serviceEndpoints = {
   improve: "/api/improve",
   translate: "/api/translate",
 };
-let chats = JSON.parse(JSON.stringify(defaultChats));
+let chats = [];
 let profile = {
   name: "Мій профіль",
   phone: "",
@@ -145,7 +81,10 @@ let profile = {
   color: "blue",
   code: "",
 };
-let activeChatId = chats[0].id;
+let activeChatId = null;
+let currentUser = null;
+let incomingMessageTimer = null;
+let lastReceivedMessageId = 0;
 let searchQuery = "";
 let activeRecorder = null;
 let activeAudioStream = null;
@@ -159,7 +98,6 @@ const statusLabels = {
 function isValidSavedState(state) {
   return state
     && Array.isArray(state.chats)
-    && state.chats.length > 0
     && state.chats.every((chat) => (
       chat
       && typeof chat.id === "string"
@@ -177,7 +115,7 @@ function isValidSavedState(state) {
 
 async function restoreSavedState() {
   try {
-    const response = await fetch("/api/state", { cache: "no-store" });
+    const response = await fetch("/api/state", { cache: "no-store", credentials: "same-origin" });
     if (!response.ok) {
       throw new Error(`Сервер повернув помилку (${response.status}).`);
     }
@@ -187,49 +125,39 @@ async function restoreSavedState() {
       profile = { ...profile, ...state.profile };
       activeChatId = chats.some((chat) => chat.id === state.activeChatId)
         ? state.activeChatId
-        : chats[0].id;
+        : (chats[0]?.id || null);
       return;
     }
+    throw new Error("Сервер повернув некоректний стан чату.");
   } catch (error) {
-    showFeatureStatus(`Базу даних тимчасово недоступно; спроба відновити локальну копію: ${getErrorMessage(error)}`);
-  }
-
-  try {
-    const savedState = localStorage.getItem(storageKey);
-    if (savedState) {
-      const state = JSON.parse(savedState);
-      if (isValidSavedState(state)) {
-        chats = state.chats;
-        profile = { ...profile, ...state.profile };
-        activeChatId = chats.some((chat) => chat.id === state.activeChatId)
-          ? state.activeChatId
-          : chats[0].id;
-      }
-    }
-  } catch (error) {
-    showFeatureStatus(`Не вдалося відновити збережені дані: ${getErrorMessage(error)}`);
+    showFeatureStatus(`Не вдалося завантажити ваші дані: ${getErrorMessage(error)}`);
+    throw error;
   }
 }
 
-async function persistStateToDatabase() {
-  try {
+let stateSaveQueue = Promise.resolve();
+
+function persistStateToDatabase() {
+  const state = JSON.stringify({ chats, profile, activeChatId });
+  stateSaveQueue = stateSaveQueue.then(async () => {
     const response = await fetch("/api/state", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chats, profile, activeChatId }),
+      credentials: "same-origin",
+      body: state,
     });
     if (!response.ok) {
       const result = await response.json().catch(() => ({}));
       throw new Error(result.error || `Сервер повернув помилку (${response.status}).`);
     }
-  } catch (error) {
-    showFeatureStatus(`Не вдалося зберегти дані в базу: ${getErrorMessage(error)}`);
-  }
+  }).catch((error) => {
+    showFeatureStatus(`Не вдалося зберегти дані: ${getErrorMessage(error)}`);
+  });
+  return stateSaveQueue;
 }
 
 function persistState() {
   try {
-    localStorage.setItem(storageKey, JSON.stringify({ chats, profile, activeChatId }));
     persistStateToDatabase();
     return true;
   } catch (error) {
@@ -558,7 +486,7 @@ function renderChatList() {
     const emptyMessage = document.createElement("p");
 
     emptyItem.className = "chat-empty";
-    emptyMessage.textContent = "Чатів не знайдено";
+    emptyMessage.textContent = "Чатів поки немає. Додайте контакт за імейлом користувача TeamChat.";
     emptyItem.append(emptyMessage);
     chatList.append(emptyItem);
     return;
@@ -799,26 +727,114 @@ chatSearchInput.addEventListener("input", (event) => {
   renderChatList();
 });
 
-messageForm.addEventListener("submit", (event) => {
+async function pollIncomingMessages() {
+  if (!currentUser) {
+    return;
+  }
+
+  try {
+    const response = await fetch(`/api/messages?after=${lastReceivedMessageId}`, {
+      cache: "no-store",
+      credentials: "same-origin",
+    });
+    if (!response.ok) {
+      throw new Error(`Сервер повернув помилку (${response.status}).`);
+    }
+    const result = await response.json();
+    let hasNewMessages = false;
+
+    result.messages.forEach((incoming) => {
+      lastReceivedMessageId = Math.max(lastReceivedMessageId, incoming.id);
+      const alreadyAdded = chats.some((chat) => (
+        chat.messages.some((message) => message.deliveryId === incoming.id)
+      ));
+      if (alreadyAdded) {
+        return;
+      }
+
+      let chat = chats.find((item) => !item.isGroup && item.email === incoming.senderEmail);
+      if (!chat) {
+        const colors = ["coral", "blue", "purple", "green", "gold"];
+        chat = {
+          id: `user-${incoming.senderId}`,
+          name: incoming.senderName,
+          initials: incoming.senderName.slice(0, 2).toUpperCase(),
+          email: incoming.senderEmail,
+          color: colors[chats.length % colors.length],
+          status: "offline",
+          messages: [],
+        };
+        chats.push(chat);
+      }
+
+      const date = new Date(incoming.datetime);
+      chat.messages.push({
+        sender: "contact",
+        author: incoming.senderName,
+        text: incoming.text,
+        time: date.toLocaleTimeString("uk-UA", { hour: "2-digit", minute: "2-digit" }),
+        datetime: incoming.datetime,
+        deliveryId: incoming.id,
+      });
+      hasNewMessages = true;
+    });
+
+    if (hasNewMessages) {
+      persistState();
+      renderChatList();
+      const activeChat = chats.find((chat) => chat.id === activeChatId);
+      if (activeChat) {
+        renderMessages(activeChat);
+      }
+      showFeatureStatus("Нове повідомлення отримано.");
+    }
+    localStorage.setItem(`teamchat-inbox-cursor-${currentUser.id}`, String(lastReceivedMessageId));
+  } catch (error) {
+    showFeatureStatus(`Не вдалося перевірити нові повідомлення: ${getErrorMessage(error)}`);
+  }
+}
+
+messageForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const text = messageInput.value.trim();
 
   if (!text) {
+    showFeatureStatus("Спочатку додайте контакт, щоб почати спілкування.");
+    return;
+  }
+  if (!chat.email) {
+    showFeatureStatus("Для доставки повідомлень потрібен імейл зареєстрованого користувача TeamChat.");
+    return;
+  }
+
+  const submitButton = messageForm.querySelector('button[type="submit"]');
+  submitButton.disabled = true;
+  let delivery;
+  try {
+    const response = await fetch("/api/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ email: chat.email, text }),
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      throw new Error(result.error || `Сервер повернув помилку (${response.status}).`);
+    }
+    delivery = result;
+  } catch (error) {
+    showFeatureStatus(`Повідомлення не надіслано: ${getErrorMessage(error)}`);
+    submitButton.disabled = false;
     return;
   }
 
   const now = new Date();
   const time = now.toLocaleTimeString("uk-UA", { hour: "2-digit", minute: "2-digit" });
-  const chat = chats.find((item) => item.id === activeChatId);
-  if (!chat) {
-    return;
-  }
-
   chat.messages.push({
     sender: "you",
     text,
     time,
-    datetime: now.toISOString(),
+    datetime: delivery.datetime || now.toISOString(),
   });
   persistState();
   messageInput.value = "";
@@ -826,6 +842,8 @@ messageForm.addEventListener("submit", (event) => {
   renderChatList();
   renderMessages(chat);
   messageInput.focus();
+  submitButton.disabled = false;
+  showFeatureStatus("Повідомлення доставлено.");
 });
 
 function resizeMessageInput() {
@@ -1051,7 +1069,7 @@ contactForm.addEventListener("submit", (event) => {
   renderChatList();
   selectChat(contact.id);
   if (stateSaved) {
-    showFeatureStatus("Контакт додано.");
+    showFeatureStatus("Контакт додано. Для доставки повідомлень контакт має мати акаунт TeamChat із цим імейлом.");
   }
 });
 
@@ -1247,17 +1265,48 @@ async function authenticate(path, payload) {
   return result;
 }
 
-function showAuthenticatedUser(user) {
+async function showAuthenticatedUser(user) {
+  if (incomingMessageTimer) {
+    window.clearInterval(incomingMessageTimer);
+  }
+  currentUser = user;
+  chats = [];
+  profile = {
+    name: user.name,
+    phone: "",
+    email: user.email,
+    avatar: user.name.slice(0, 1).toUpperCase(),
+    color: "blue",
+    code: "",
+  };
+  activeChatId = null;
   authScreen.hidden = true;
   appShell.hidden = false;
   appShell.classList.remove("app-shell-enter");
   void appShell.offsetWidth;
   appShell.classList.add("app-shell-enter");
-  if (user?.name) {
-    profile = { ...profile, name: user.name };
-  }
+  await restoreSavedState();
   populateProfileForm();
+  renderChatList();
+  const activeChat = chats.find((chat) => chat.id === activeChatId);
+  if (activeChat) {
+    selectChat(activeChatId, false);
+  } else {
+    conversationHeading.textContent = "Почніть спілкування";
+    conversationStatus.textContent = "Додайте контакт за імейлом користувача TeamChat.";
+    conversationAvatar.textContent = profile.avatar;
+    conversationAvatar.className = `avatar avatar-${profile.color}`;
+    messagesList.replaceChildren();
+  }
+  resizeMessageInput();
   restoreTheme();
+  try {
+    lastReceivedMessageId = Number(localStorage.getItem(`teamchat-inbox-cursor-${user.id}`)) || 0;
+  } catch {
+    lastReceivedMessageId = 0;
+  }
+  await pollIncomingMessages();
+  incomingMessageTimer = window.setInterval(pollIncomingMessages, 2500);
 }
 
 loginForm.addEventListener("submit", async (event) => {
@@ -1270,7 +1319,7 @@ loginForm.addEventListener("submit", async (event) => {
       email: document.querySelector("#login-email").value,
       password: document.querySelector("#login-password").value,
     });
-    showAuthenticatedUser(result.user);
+    await showAuthenticatedUser(result.user);
   } catch (error) {
     loginError.textContent = getErrorMessage(error);
   } finally {
@@ -1289,7 +1338,7 @@ registerForm.addEventListener("submit", async (event) => {
       email: document.querySelector("#register-email").value,
       password: document.querySelector("#register-password").value,
     });
-    showAuthenticatedUser(result.user);
+    await showAuthenticatedUser(result.user);
   } catch (error) {
     registerError.textContent = getErrorMessage(error);
   } finally {
@@ -1313,6 +1362,11 @@ authSwitch.addEventListener("click", () => {
 });
 
 logoutButton.addEventListener("click", async () => {
+  if (incomingMessageTimer) {
+    window.clearInterval(incomingMessageTimer);
+    incomingMessageTimer = null;
+  }
+  currentUser = null;
   try {
     await fetch("/api/logout", { method: "POST", credentials: "same-origin" });
   } catch (error) {
@@ -1330,11 +1384,7 @@ async function initializeApp() {
     if (response.ok) {
       const session = await response.json();
       if (session.authenticated) {
-        showAuthenticatedUser(session.user);
-        await restoreSavedState();
-        populateProfileForm();
-        selectChat(activeChatId, false);
-        resizeMessageInput();
+        await showAuthenticatedUser(session.user);
         return;
       }
     }

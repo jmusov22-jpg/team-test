@@ -45,6 +45,33 @@ class AiServiceEndpointTests(unittest.TestCase):
         with response:
             return response.status, json.loads(response.read().decode("utf-8"))
 
+    def request_json(self, path, method="GET", payload=None, cookie=None):
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"}
+        if cookie:
+            headers["Cookie"] = cookie
+        request = Request(
+            f"{self.base_url}{path}",
+            data=body,
+            headers=headers,
+            method=method,
+        )
+        try:
+            response = urlopen(request, timeout=2)
+        except HTTPError as error:
+            response = error
+        with response:
+            return response.status, json.loads(response.read().decode("utf-8")), response.headers
+
+    def register(self, name, email):
+        status, result, headers = self.request_json(
+            "/api/register",
+            "POST",
+            {"name": name, "email": email, "password": "test-password"},
+        )
+        self.assertEqual(status, 201)
+        return result["user"], headers["Set-Cookie"].split(";", 1)[0]
+
     def test_improve_and_translate_return_expected_fields(self):
         with patch.object(server, "call_ai", return_value="Оброблений текст") as call_ai:
             status, improve_result = self.post("/api/improve", {"text": "покращи це", "language": "uk"})
@@ -82,54 +109,56 @@ class AiServiceEndpointTests(unittest.TestCase):
         self.assertEqual(result, "Готовий текст")
         self.assertEqual(request.get_header("Authorization"), "Bearer test-key")
 
-    def test_database_state_round_trip(self):
-        state = {
-            "activeChatId": "chat-1",
-            "profile": {
-                "name": "Тест",
-                "phone": "+380",
-                "email": "test@example.com",
-                "avatar": "Т",
-                "color": "blue",
-                "code": "ABC123",
-            },
+    def test_accounts_have_private_state_and_can_deliver_messages(self):
+        first_user, first_cookie = self.register("Перший", "first@example.com")
+        second_user, second_cookie = self.register("Другий", "second@example.com")
+        first_state = {
+            "activeChatId": "second",
+            "profile": {"name": "Перший", "email": "first@example.com"},
             "chats": [
                 {
-                    "id": "chat-1",
-                    "name": "Тестовий чат",
-                    "initials": "ТЧ",
-                    "color": "coral",
-                    "status": "online",
-                    "messages": [
-                        {
-                            "sender": "you",
-                            "text": "Привіт",
-                            "time": "12:00",
-                            "datetime": "2026-11-21T12:00",
-                        },
-                    ],
+                    "id": "second",
+                    "name": "Другий",
+                    "email": "second@example.com",
+                    "messages": [],
                 },
             ],
         }
 
-        put_request = Request(
-            f"{self.base_url}/api/state",
-            data=json.dumps(state).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="PUT",
+        status, result, _ = self.request_json("/api/state", "PUT", first_state, first_cookie)
+        self.assertEqual((status, result), (200, {"saved": True}))
+        status, second_state, _ = self.request_json("/api/state", cookie=second_cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(second_state["chats"], [])
+        status, loaded_first_state, _ = self.request_json("/api/state", cookie=first_cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(loaded_first_state["profile"]["name"], "Перший")
+
+        status, _, _ = self.request_json("/api/state")
+        self.assertEqual(status, 401)
+
+        status, sent, _ = self.request_json(
+            "/api/messages",
+            "POST",
+            {"email": second_user["email"], "text": "Доброго дня"},
+            first_cookie,
         )
-        with urlopen(put_request, timeout=2) as response:
-            put_result = json.loads(response.read().decode("utf-8"))
-            self.assertEqual(response.status, 200)
-            self.assertTrue(put_result["saved"])
+        self.assertEqual(status, 201)
+        status, inbox, _ = self.request_json("/api/messages?after=0", cookie=second_cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(inbox["messages"]), 1)
+        self.assertEqual(inbox["messages"][0]["text"], "Доброго дня")
+        self.assertEqual(inbox["messages"][0]["senderId"], first_user["id"])
+        self.assertEqual(inbox["messages"][0]["id"], sent["id"])
 
-        get_request = Request(f"{self.base_url}/api/state")
-        with urlopen(get_request, timeout=2) as response:
-            loaded = json.loads(response.read().decode("utf-8"))
-
-        self.assertEqual(loaded["profile"]["name"], "Тест")
-        self.assertEqual(loaded["activeChatId"], "chat-1")
-        self.assertEqual(loaded["chats"][0]["messages"][0]["text"], "Привіт")
+        status, result, _ = self.request_json(
+            "/api/messages",
+            "POST",
+            {"email": "unknown@example.com", "text": "Куди це піде?"},
+            first_cookie,
+        )
+        self.assertEqual(status, 404)
+        self.assertIn("не знайдено", result["error"])
 
 
 if __name__ == "__main__":

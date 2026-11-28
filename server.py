@@ -9,7 +9,7 @@ import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -97,6 +97,25 @@ def init_database():
                 expires_at INTEGER NOT NULL,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS user_states (
+                user_id INTEGER PRIMARY KEY,
+                state_json TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS direct_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender_id INTEGER NOT NULL,
+                recipient_id INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY (recipient_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_direct_messages_recipient
+            ON direct_messages(recipient_id, id);
             """
         )
 
@@ -362,6 +381,118 @@ def get_session_user(handler):
     return None
 
 
+def load_user_state(user):
+    with get_database() as connection:
+        row = connection.execute(
+            "SELECT state_json FROM user_states WHERE user_id = ?",
+            (user["id"],),
+        ).fetchone()
+    if row:
+        return json.loads(row["state_json"])
+    return {
+        "chats": [],
+        "profile": {
+            "name": user["name"],
+            "phone": "",
+            "email": user["email"],
+            "avatar": user["name"][:1].upper(),
+            "color": "blue",
+            "code": "",
+        },
+        "activeChatId": None,
+    }
+
+
+def save_user_state(user, state):
+    if not isinstance(state, dict):
+        raise ServiceError("Стан чату має бути JSON-об’єктом.", 400)
+    if not isinstance(state.get("chats"), list) or not isinstance(state.get("profile"), dict):
+        raise ServiceError("Некоректна структура стану чату.", 400)
+    for chat in state["chats"]:
+        if not isinstance(chat, dict) or not isinstance(chat.get("id"), str) or not isinstance(chat.get("name"), str):
+            raise ServiceError("Некоректний формат чату.", 400)
+        messages = chat.get("messages", [])
+        if not isinstance(messages, list):
+            raise ServiceError("Некоректний формат повідомлень.", 400)
+        for message in messages:
+            if (
+                not isinstance(message, dict)
+                or message.get("sender") not in ("you", "contact")
+                or not isinstance(message.get("text"), str)
+            ):
+                raise ServiceError("Некоректний формат повідомлення.", 400)
+
+    encoded_state = json.dumps(state, ensure_ascii=False)
+    with get_database() as connection:
+        connection.execute(
+            """
+            INSERT INTO user_states (user_id, state_json) VALUES (?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET state_json = excluded.state_json
+            """,
+            (user["id"], encoded_state),
+        )
+
+
+def store_direct_message(sender, payload):
+    if not isinstance(payload, dict):
+        raise ServiceError("Запит має бути JSON-об’єктом.", 400)
+    recipient_email = payload.get("email")
+    text = payload.get("text")
+    if not isinstance(recipient_email, str) or not recipient_email.strip():
+        raise ServiceError("Для доставки потрібен імейл одержувача.", 400)
+    if not isinstance(text, str) or not text.strip():
+        raise ServiceError("Введіть текст повідомлення.", 400)
+    text = text.strip()
+    if len(text) > MAX_TEXT_LENGTH:
+        raise ServiceError("Повідомлення не може перевищувати 5000 символів.", 413)
+
+    with get_database() as connection:
+        recipient = connection.execute(
+            "SELECT id FROM users WHERE email = ?",
+            (recipient_email.strip().lower()[:254],),
+        ).fetchone()
+        if recipient is None:
+            raise ServiceError("Одержувача з таким імейлом не знайдено. Він має спершу зареєструватися.", 404)
+        if recipient["id"] == sender["id"]:
+            raise ServiceError("Не можна надсилати повідомлення самому собі.", 400)
+
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        cursor = connection.execute(
+            """
+            INSERT INTO direct_messages (sender_id, recipient_id, text, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (sender["id"], recipient["id"], text, now),
+        )
+        return {"id": cursor.lastrowid, "datetime": now}
+
+
+def load_incoming_messages(user, after_id):
+    with get_database() as connection:
+        rows = connection.execute(
+            """
+            SELECT m.id, m.text, m.created_at, u.id AS sender_id, u.name AS sender_name, u.email AS sender_email
+            FROM direct_messages m
+            JOIN users u ON u.id = m.sender_id
+            WHERE m.recipient_id = ? AND m.id > ?
+            ORDER BY m.id
+            LIMIT 500
+            """,
+            (user["id"], after_id),
+        ).fetchall()
+    return [
+        {
+            "id": row["id"],
+            "text": row["text"],
+            "datetime": row["created_at"],
+            "senderId": row["sender_id"],
+            "senderName": row["sender_name"],
+            "senderEmail": row["sender_email"],
+        }
+        for row in rows
+    ]
+
+
 def call_ai(system_prompt, text):
     api_key = os.environ.get("OPENAI_API_KEY", "").strip()
     if not api_key:
@@ -419,20 +550,38 @@ class TeamChatRequestHandler(SimpleHTTPRequestHandler):
         super().__init__(*args, directory=str(ROOT), **kwargs)
 
     def do_GET(self):
-        if urlsplit(self.path).path == "/health":
+        parsed_path = urlsplit(self.path)
+        if parsed_path.path == "/health":
             self._send_json({"status": "ok"})
             return
-        if urlsplit(self.path).path == "/api/session":
+        if parsed_path.path == "/api/session":
             user = get_session_user(self)
             self._send_json({"authenticated": user is not None, "user": user})
             return
-        if urlsplit(self.path).path == "/api/state":
+        if parsed_path.path in ("/api/state", "/api/messages"):
+            user = get_session_user(self)
+            if user is None:
+                self._send_json({"error": "Увійдіть у свій акаунт."}, 401)
+                return
+        if parsed_path.path == "/api/state":
             try:
-                state = load_state()
-                self._send_json(state if state is not None else {}, 200)
+                self._send_json(load_user_state(user), 200)
             except Exception:
                 self.log_error("Unexpected error while loading state")
                 self._send_json({"error": "Не вдалося завантажити дані з бази."}, 500)
+            return
+        if parsed_path.path == "/api/messages":
+            try:
+                raw_after = parse_qs(parsed_path.query).get("after", ["0"])[0]
+                after_id = int(raw_after)
+                if after_id < 0:
+                    raise ValueError
+                self._send_json({"messages": load_incoming_messages(user, after_id)})
+            except ValueError:
+                self._send_json({"error": "Некоректний ідентифікатор повідомлення."}, 400)
+            except Exception:
+                self.log_error("Unexpected error while loading incoming messages")
+                self._send_json({"error": "Не вдалося завантажити повідомлення."}, 500)
             return
         super().do_GET()
 
@@ -440,9 +589,13 @@ class TeamChatRequestHandler(SimpleHTTPRequestHandler):
         if urlsplit(self.path).path != "/api/state":
             self._send_json({"error": "Такий ресурс не знайдено."}, 404)
             return
+        user = get_session_user(self)
+        if user is None:
+            self._send_json({"error": "Увійдіть у свій акаунт."}, 401)
+            return
         try:
             state = self._read_json()
-            save_state(state)
+            save_user_state(user, state)
             self._send_json({"saved": True})
         except ServiceError as error:
             self._send_json({"error": str(error)}, error.status_code)
@@ -457,6 +610,22 @@ class TeamChatRequestHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
+        if path == "/api/messages":
+            user = get_session_user(self)
+            if user is None:
+                self._send_json({"error": "Увійдіть у свій акаунт."}, 401)
+                return
+            try:
+                result = store_direct_message(user, self._read_json())
+                self._send_json(result, 201)
+            except ServiceError as error:
+                self._send_json({"error": str(error)}, error.status_code)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json({"error": "Надішліть коректний JSON-запит."}, 400)
+            except Exception:
+                self.log_error("Unexpected error while delivering a message")
+                self._send_json({"error": "Не вдалося доставити повідомлення."}, 500)
+            return
         if path in ("/api/register", "/api/login", "/api/logout"):
             try:
                 if path == "/api/logout":
