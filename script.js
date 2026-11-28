@@ -49,6 +49,8 @@ const contactPhoneInput = document.querySelector("#contact-phone");
 const contactEmailInput = document.querySelector("#contact-email");
 const contactCodeInput = document.querySelector("#contact-code");
 const cancelContactButton = document.querySelector("#cancel-contact");
+const contactsToggle = document.querySelector("#contacts-toggle");
+const contactsList = document.querySelector("#contacts-list");
 const themeSelect = document.querySelector("#theme-select");
 const authScreen = document.querySelector("#auth-screen");
 const appShell = document.querySelector("#app-shell");
@@ -465,6 +467,7 @@ function openGroupMembersEditor(chat) {
 }
 
 function renderChatList() {
+  renderContacts();
   const normalizedQuery = searchQuery.trim();
 
   if (normalizedQuery) {
@@ -529,6 +532,55 @@ function renderChatList() {
     button.append(avatar, details, time);
     item.append(button);
     chatList.append(item);
+  });
+}
+
+function renderContacts() {
+  const contacts = chats.filter((chat) => !chat.isGroup);
+  contactsList.replaceChildren();
+
+  if (contacts.length === 0) {
+    const emptyItem = document.createElement("li");
+    const emptyMessage = document.createElement("p");
+
+    emptyItem.className = "chat-empty";
+    emptyMessage.textContent = "Контактів поки немає. Додайте контакт, щоб він з’явився тут.";
+    emptyItem.append(emptyMessage);
+    contactsList.append(emptyItem);
+    return;
+  }
+
+  contacts.forEach((contact) => {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    const avatar = document.createElement("span");
+    const details = document.createElement("span");
+    const name = document.createElement("span");
+    const address = document.createElement("span");
+
+    button.type = "button";
+    button.className = "chat-item contact-item";
+    button.setAttribute("aria-pressed", String(contact.id === activeChatId));
+    button.addEventListener("click", () => {
+      contactsList.hidden = true;
+      contactsToggle.setAttribute("aria-expanded", "false");
+      selectChat(contact.id);
+    });
+
+    avatar.className = `avatar avatar-${contact.color}`;
+    avatar.setAttribute("aria-hidden", "true");
+    avatar.textContent = contact.avatar || contact.initials;
+
+    details.className = "chat-details";
+    name.className = "chat-name";
+    name.textContent = contact.name;
+    address.className = "chat-preview";
+    address.textContent = contact.email || contact.phone || "Немає контактних даних";
+
+    details.append(name, address);
+    button.append(avatar, details);
+    item.append(button);
+    contactsList.append(item);
   });
 }
 
@@ -725,6 +777,11 @@ function selectChat(chatId, shouldPersist = true) {
 chatSearchInput.addEventListener("input", (event) => {
   searchQuery = event.target.value;
   renderChatList();
+});
+
+contactsToggle.addEventListener("click", () => {
+  contactsList.hidden = !contactsList.hidden;
+  contactsToggle.setAttribute("aria-expanded", String(!contactsList.hidden));
 });
 
 async function pollIncomingMessages() {
