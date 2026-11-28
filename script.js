@@ -854,8 +854,13 @@ async function pollIncomingMessages() {
 messageForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const text = messageInput.value.trim();
+  const chat = chats.find((item) => item.id === activeChatId);
 
   if (!text) {
+    showFeatureStatus("Введіть текст повідомлення.");
+    return;
+  }
+  if (!chat) {
     showFeatureStatus("Спочатку додайте контакт, щоб почати спілкування.");
     return;
   }
