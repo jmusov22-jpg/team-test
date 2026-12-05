@@ -799,6 +799,7 @@ async function pollIncomingMessages() {
     }
     const result = await response.json();
     let hasNewMessages = false;
+    let firstIncomingChatId = null;
 
     result.messages.forEach((incoming) => {
       lastReceivedMessageId = Math.max(lastReceivedMessageId, incoming.id);
@@ -809,7 +810,10 @@ async function pollIncomingMessages() {
         return;
       }
 
-      let chat = chats.find((item) => !item.isGroup && item.email === incoming.senderEmail);
+      let chat = chats.find((item) => (
+        !item.isGroup
+        && item.email?.toLowerCase() === incoming.senderEmail.toLowerCase()
+      ));
       if (!chat) {
         const colors = ["coral", "blue", "purple", "green", "gold"];
         chat = {
@@ -833,12 +837,20 @@ async function pollIncomingMessages() {
         datetime: incoming.datetime,
         deliveryId: incoming.id,
       });
+      if (!firstIncomingChatId) {
+        firstIncomingChatId = chat.id;
+      }
       hasNewMessages = true;
     });
 
     if (hasNewMessages) {
       persistState();
       renderChatList();
+      if (!activeChatId) {
+        if (firstIncomingChatId) {
+          selectChat(firstIncomingChatId, false);
+        }
+      }
       const activeChat = chats.find((chat) => chat.id === activeChatId);
       if (activeChat) {
         renderMessages(activeChat);
@@ -897,6 +909,7 @@ messageForm.addEventListener("submit", async (event) => {
     text,
     time,
     datetime: delivery.datetime || now.toISOString(),
+    deliveryId: delivery.id,
   });
   persistState();
   messageInput.value = "";
@@ -1081,9 +1094,9 @@ cancelContactButton.addEventListener("click", () => {
   contactForm.hidden = true;
 });
 
-contactForm.addEventListener("submit", (event) => {
+contactForm.addEventListener("submit", async (event) => {
   event.preventDefault();
-  const name = contactNameInput.value.trim();
+  let name = contactNameInput.value.trim();
   const phone = contactPhoneInput.value.trim();
   const email = contactEmailInput.value.trim().toLowerCase();
   const code = contactCodeInput.value.trim().toUpperCase();
@@ -1102,6 +1115,31 @@ contactForm.addEventListener("submit", (event) => {
   if (duplicate) {
     showFeatureStatus(`${duplicate.name} уже є у списку контактів.`);
     return;
+  }
+
+  if (email) {
+    const submitButton = contactForm.querySelector('button[type="submit"]');
+    submitButton.disabled = true;
+    try {
+      const response = await fetch(`/api/users/lookup?email=${encodeURIComponent(email)}`, {
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        throw new Error(result.error || "Не вдалося перевірити користувача.");
+      }
+      if (result.user.email.toLowerCase() === currentUser.email.toLowerCase()) {
+        throw new Error("Не можна додавати власний акаунт як контакт.");
+      }
+      name = name || result.user.name;
+    } catch (error) {
+      showFeatureStatus(getErrorMessage(error));
+      submitButton.disabled = false;
+      return;
+    } finally {
+      submitButton.disabled = false;
+    }
   }
 
   const now = new Date();

@@ -166,6 +166,40 @@ class AiServiceEndpointTests(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertIn("не знайдено", result["error"])
 
+    def test_registered_contact_lookup_and_bidirectional_reply(self):
+        first_user, first_cookie = self.register("Марія", "maria@example.com")
+        second_user, second_cookie = self.register("Іван", "ivan@example.com")
+
+        status, lookup, _ = self.request_json(
+            f"/api/users/lookup?email={second_user['email']}",
+            cookie=first_cookie,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(lookup["user"]["email"], second_user["email"])
+
+        status, first_sent, _ = self.request_json(
+            "/api/messages",
+            "POST",
+            {"email": second_user["email"], "text": "Привіт!"},
+            first_cookie,
+        )
+        self.assertEqual(status, 201)
+        status, second_inbox, _ = self.request_json("/api/messages?after=0", cookie=second_cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(second_inbox["messages"][-1]["text"], "Привіт!")
+
+        status, reply, _ = self.request_json(
+            "/api/messages",
+            "POST",
+            {"email": first_user["email"], "text": "Вітаю тебе!"},
+            second_cookie,
+        )
+        self.assertEqual(status, 201)
+        status, first_inbox, _ = self.request_json("/api/messages?after=0", cookie=first_cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(first_inbox["messages"][-1]["text"], "Вітаю тебе!")
+        self.assertEqual(first_inbox["messages"][-1]["senderId"], second_user["id"])
+
 
 if __name__ == "__main__":
     unittest.main()

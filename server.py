@@ -516,6 +516,24 @@ def load_incoming_messages(user, after_id):
     ]
 
 
+def find_registered_user(email):
+    if not isinstance(email, str) or not email.strip():
+        raise ServiceError("Введіть імейл користувача.", 400)
+    normalized_email = email.strip().lower()[:254]
+    with get_database() as connection:
+        row = connection.execute(
+            "SELECT id, name, email FROM users WHERE email = ?",
+            (normalized_email,),
+        ).fetchone()
+    if row is None:
+        raise ServiceError("Користувача з таким імейлом не знайдено.", 404)
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "email": row["email"],
+    }
+
+
 def call_ai(system_prompt, text):
     api_key = os.environ.get("OPENAI_API_KEY", "").strip()
     if not api_key:
@@ -576,6 +594,17 @@ class TeamChatRequestHandler(SimpleHTTPRequestHandler):
         parsed_path = urlsplit(self.path)
         if parsed_path.path == "/health":
             self._send_json({"status": "ok"})
+            return
+        if parsed_path.path == "/api/users/lookup":
+            user = get_session_user(self)
+            if user is None:
+                self._send_json({"error": "Увійдіть у свій акаунт."}, 401)
+                return
+            try:
+                email = parse_qs(parsed_path.query).get("email", [""])[0]
+                self._send_json({"user": find_registered_user(email)})
+            except ServiceError as error:
+                self._send_json({"error": str(error)}, error.status_code)
             return
         if parsed_path.path == "/api/session":
             user = get_session_user(self)
