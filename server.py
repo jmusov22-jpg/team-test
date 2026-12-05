@@ -111,6 +111,9 @@ def init_database():
                 recipient_id INTEGER NOT NULL,
                 text TEXT NOT NULL,
                 created_at TEXT NOT NULL,
+                group_id TEXT,
+                group_name TEXT,
+                group_member_emails TEXT,
                 FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE,
                 FOREIGN KEY (recipient_id) REFERENCES users(id) ON DELETE CASCADE
             );
@@ -119,6 +122,16 @@ def init_database():
             ON direct_messages(recipient_id, id);
             """
         )
+        columns = {
+            row[1]
+            for row in connection.execute("PRAGMA table_info(direct_messages)").fetchall()
+        }
+        if "group_id" not in columns:
+            connection.execute("ALTER TABLE direct_messages ADD COLUMN group_id TEXT")
+        if "group_name" not in columns:
+            connection.execute("ALTER TABLE direct_messages ADD COLUMN group_name TEXT")
+        if "group_member_emails" not in columns:
+            connection.execute("ALTER TABLE direct_messages ADD COLUMN group_member_emails TEXT")
 
 
 def get_database():
@@ -460,41 +473,81 @@ def store_direct_message(sender, payload):
     if not isinstance(payload, dict):
         raise ServiceError("Запит має бути JSON-об’єктом.", 400)
     recipient_email = payload.get("email")
+    recipient_emails = payload.get("emails")
+    group_id = payload.get("groupId")
+    group_name = payload.get("groupName")
     text = payload.get("text")
-    if not isinstance(recipient_email, str) or not recipient_email.strip():
-        raise ServiceError("Для доставки потрібен імейл одержувача.", 400)
     if not isinstance(text, str) or not text.strip():
         raise ServiceError("Введіть текст повідомлення.", 400)
     text = text.strip()
     if len(text) > MAX_TEXT_LENGTH:
         raise ServiceError("Повідомлення не може перевищувати 5000 символів.", 413)
 
-    with get_database() as connection:
-        recipient = connection.execute(
-            "SELECT id FROM users WHERE email = ?",
-            (recipient_email.strip().lower()[:254],),
-        ).fetchone()
-        if recipient is None:
-            raise ServiceError("Одержувача з таким імейлом не знайдено. Він має спершу зареєструватися.", 404)
-        if recipient["id"] == sender["id"]:
-            raise ServiceError("Не можна надсилати повідомлення самому собі.", 400)
+    if isinstance(recipient_emails, list):
+        normalized_emails = list(dict.fromkeys(
+            str(email).strip().lower()[:254]
+            for email in recipient_emails
+            if isinstance(email, str) and email.strip()
+        ))
+        if not normalized_emails:
+            raise ServiceError("Укажіть зареєстрованих учасників групи.", 400)
+        if not isinstance(group_id, str) or not group_id.strip():
+            raise ServiceError("Для групового повідомлення потрібен ідентифікатор групи.", 400)
+        if not isinstance(group_name, str) or not group_name.strip():
+            group_name = "Група"
+        group_name = group_name.strip()[:40]
+        group_member_emails = json.dumps(normalized_emails, ensure_ascii=False)
+    else:
+        if not isinstance(recipient_email, str) or not recipient_email.strip():
+            raise ServiceError("Для доставки потрібен імейл одержувача.", 400)
+        normalized_emails = [recipient_email.strip().lower()[:254]]
+        group_id = None
+        group_name = None
+        group_member_emails = None
 
+    with get_database() as connection:
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        cursor = connection.execute(
-            """
-            INSERT INTO direct_messages (sender_id, recipient_id, text, created_at)
-            VALUES (?, ?, ?, ?)
-            """,
-            (sender["id"], recipient["id"], text, now),
-        )
-        return {"id": cursor.lastrowid, "datetime": now}
+        message_ids = []
+        delivered_emails = []
+        for normalized_email in normalized_emails:
+            recipient = connection.execute(
+                "SELECT id FROM users WHERE email = ?",
+                (normalized_email,),
+            ).fetchone()
+            if recipient is None:
+                raise ServiceError(
+                    f"Користувача {normalized_email} не знайдено. Він має спершу зареєструватися.",
+                    404,
+                )
+            if recipient["id"] == sender["id"]:
+                continue
+            cursor = connection.execute(
+                """
+                INSERT INTO direct_messages
+                (sender_id, recipient_id, text, created_at, group_id, group_name, group_member_emails)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (sender["id"], recipient["id"], text, now, group_id, group_name, group_member_emails),
+            )
+            message_ids.append(cursor.lastrowid)
+            delivered_emails.append(normalized_email)
+
+        if not message_ids:
+            raise ServiceError("Немає інших зареєстрованих учасників для доставки.", 400)
+        return {
+            "id": message_ids[0],
+            "ids": message_ids,
+            "datetime": now,
+            "deliveredEmails": delivered_emails,
+        }
 
 
 def load_incoming_messages(user, after_id):
     with get_database() as connection:
         rows = connection.execute(
             """
-            SELECT m.id, m.text, m.created_at, u.id AS sender_id, u.name AS sender_name, u.email AS sender_email
+            SELECT m.id, m.text, m.created_at, m.group_id, m.group_name, m.group_member_emails,
+                   u.id AS sender_id, u.name AS sender_name, u.email AS sender_email
             FROM direct_messages m
             JOIN users u ON u.id = m.sender_id
             WHERE m.recipient_id = ? AND m.id > ?
@@ -511,6 +564,9 @@ def load_incoming_messages(user, after_id):
             "senderId": row["sender_id"],
             "senderName": row["sender_name"],
             "senderEmail": row["sender_email"],
+            "groupId": row["group_id"],
+            "groupName": row["group_name"],
+            "groupMemberEmails": json.loads(row["group_member_emails"]) if row["group_member_emails"] else [],
         }
         for row in rows
     ]

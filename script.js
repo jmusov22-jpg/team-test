@@ -810,6 +810,66 @@ async function pollIncomingMessages() {
         return;
       }
 
+      if (incoming.groupId) {
+        let groupChat = chats.find((item) => item.isGroup && item.id === incoming.groupId);
+        if (!groupChat) {
+          const memberEmails = [...new Set([
+            incoming.senderEmail,
+            ...(incoming.groupMemberEmails || []).filter((email) => (
+              email !== incoming.senderEmail
+              && email !== currentUser.email
+            )),
+          ])];
+          const members = memberEmails.map((email) => {
+            let contact = chats.find((item) => !item.isGroup && item.email?.toLowerCase() === email.toLowerCase());
+            if (!contact) {
+              contact = {
+                id: `user-${email}`,
+                name: email === incoming.senderEmail ? incoming.senderName : email,
+                initials: (email === incoming.senderEmail ? incoming.senderName : email).slice(0, 2).toUpperCase(),
+                email,
+                color: "blue",
+                status: "offline",
+                messages: [],
+              };
+              chats.push(contact);
+            }
+            return {
+              id: contact.id,
+              name: contact.name,
+              initials: contact.initials,
+              email: contact.email,
+              color: contact.color,
+              status: contact.status,
+            };
+          });
+          groupChat = {
+            id: incoming.groupId,
+            name: incoming.groupName || "Група",
+            initials: (incoming.groupName || "Група").slice(0, 2).toUpperCase(),
+            color: "blue",
+            isGroup: true,
+            members,
+            messages: [],
+          };
+          chats.push(groupChat);
+        }
+        if (groupChat) {
+          const date = new Date(incoming.datetime);
+          groupChat.messages.push({
+            sender: "contact",
+            author: incoming.senderName,
+            text: incoming.text,
+            time: date.toLocaleTimeString("uk-UA", { hour: "2-digit", minute: "2-digit" }),
+            datetime: incoming.datetime,
+            deliveryId: incoming.id,
+          });
+          firstIncomingChatId = firstIncomingChatId || groupChat.id;
+          hasNewMessages = true;
+          return;
+        }
+      }
+
       let chat = chats.find((item) => (
         !item.isGroup
         && item.email?.toLowerCase() === incoming.senderEmail.toLowerCase()
@@ -876,9 +936,22 @@ messageForm.addEventListener("submit", async (event) => {
     showFeatureStatus("Спочатку додайте контакт, щоб почати спілкування.");
     return;
   }
-  if (!chat.email) {
+  if (!chat.isGroup && !chat.email) {
     showFeatureStatus("Для доставки повідомлень потрібен імейл зареєстрованого користувача TeamChat.");
     return;
+  }
+  if (chat.isGroup && (!Array.isArray(chat.members) || chat.members.length === 0)) {
+    showFeatureStatus("У групі немає учасників для доставки.");
+    return;
+  }
+  if (chat.isGroup) {
+    const memberEmails = chat.members
+      .map((member) => member.email)
+      .filter((email) => typeof email === "string" && email.trim());
+    if (memberEmails.length === 0) {
+      showFeatureStatus("Додайте до учасників зареєстровані імейли контактів.");
+      return;
+    }
   }
 
   const submitButton = messageForm.querySelector('button[type="submit"]');
@@ -889,7 +962,14 @@ messageForm.addEventListener("submit", async (event) => {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       credentials: "same-origin",
-      body: JSON.stringify({ email: chat.email, text }),
+      body: JSON.stringify(chat.isGroup
+        ? {
+            emails: chat.members.map((member) => member.email).filter(Boolean),
+            groupId: chat.id,
+            groupName: chat.name,
+            text,
+          }
+        : { email: chat.email, text }),
     });
     const result = await response.json();
     if (!response.ok) {
@@ -978,7 +1058,7 @@ groupEditForm.addEventListener("submit", (event) => {
 
   chat.members = chats
     .filter((item) => !item.isGroup && memberIds.includes(item.id))
-    .map(({ id, name, initials, color, status }) => ({ id, name, initials, color, status }));
+    .map(({ id, name, initials, email, color, status }) => ({ id, name, initials, email, color, status }));
 
   const stateSaved = persistState();
   groupEditForm.hidden = true;
@@ -1007,7 +1087,7 @@ groupForm.addEventListener("submit", (event) => {
 
   const members = chats
     .filter((chat) => memberIds.includes(chat.id))
-    .map(({ id, name: memberName, status }) => ({ id, name: memberName, status }));
+    .map(({ id, name: memberName, email, status }) => ({ id, name: memberName, email, status }));
   const now = new Date();
   const group = {
     id: `group-${Date.now()}`,

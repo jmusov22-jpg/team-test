@@ -200,6 +200,39 @@ class AiServiceEndpointTests(unittest.TestCase):
         self.assertEqual(first_inbox["messages"][-1]["text"], "Вітаю тебе!")
         self.assertEqual(first_inbox["messages"][-1]["senderId"], second_user["id"])
 
+    def test_group_messages_are_delivered_to_all_members(self):
+        first_user, first_cookie = self.register("Олена", "olena@example.com")
+        second_user, second_cookie = self.register("Богдан", "bohdan@example.com")
+        third_user, third_cookie = self.register("Дарина", "daryna@example.com")
+
+        status, sent, _ = self.request_json(
+            "/api/messages",
+            "POST",
+            {
+                "emails": [second_user["email"], third_user["email"]],
+                "groupId": "group-team",
+                "groupName": "Команда",
+                "text": "Привіт усій групі!",
+            },
+            first_cookie,
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(len(sent["ids"]), 2)
+
+        status, second_inbox, _ = self.request_json("/api/messages?after=0", cookie=second_cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(second_inbox["messages"][0]["groupId"], "group-team")
+        self.assertEqual(second_inbox["messages"][0]["groupName"], "Команда")
+        self.assertEqual(second_inbox["messages"][0]["text"], "Привіт усій групі!")
+
+        status, third_inbox, _ = self.request_json("/api/messages?after=0", cookie=third_cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(third_inbox["messages"][0]["groupId"], "group-team")
+        self.assertEqual(third_inbox["messages"][0]["groupMemberEmails"], [
+            second_user["email"],
+            third_user["email"],
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()
